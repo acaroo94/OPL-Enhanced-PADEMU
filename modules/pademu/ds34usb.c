@@ -355,8 +355,9 @@ static void DS3USB_init(int pad)
 // USB report layout: ID, LX, LY, RX, RY, L2, R2, sequence, buttons.
 static void readDS5Report(const u8 *data, ds34usb_device *pad)
 {
-    struct ds4report report = {0};
+    struct ds4report report;
 
+    mips_memset(&report, 0, sizeof(report));
     report.ReportID = DS5_USB_REPORT_ID;
     report.LeftStickX = data[1];
     report.LeftStickY = data[2];
