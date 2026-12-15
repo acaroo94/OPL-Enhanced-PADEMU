@@ -459,24 +459,24 @@ int ds34usb_get_data(u8 *dst, int size, int port)
 
     PollSema(ds34pad[port].sema);
 
-   usb_resulCode[port] = 1;
-   usb_report_bytes[port] = 0;
-
-ret = UsbInterruptTransfer(ds34pad[port].interruptEndp, usb_buf, MAX_BUFFER_SIZE, usb_data_cb, (void *)port);
-
-if (ret == USB_RC_OK) {
-    TransferWait(ds34pad[port].sema);
-
-    if (!usb_resulCode[port]) {
-        if (ds34pad[port].type != DS4 ||
-            (usb_report_bytes[port] >= (int)sizeof(struct ds4report) &&
-             usb_report_bytes[port] <= MAX_BUFFER_SIZE &&
-             usb_buf[0] == 0x01)) {
-            readReport(usb_buf, port);
-        }
-    }
-
     usb_resulCode[port] = 1;
+    usb_report_bytes[port] = 0;
+
+    ret = UsbInterruptTransfer(ds34pad[port].interruptEndp, usb_buf, MAX_BUFFER_SIZE, usb_data_cb, (void *)port);
+
+    if (ret == USB_RC_OK) {
+        TransferWait(ds34pad[port].sema);
+
+        if (!usb_resulCode[port]) {
+            if (ds34pad[port].type != DS4 ||
+                (usb_report_bytes[port] >= (int)sizeof(struct ds4report) &&
+                 usb_report_bytes[port] <= MAX_BUFFER_SIZE &&
+                 usb_buf[0] == 0x01)) {
+                readReport(usb_buf, port);
+            }
+        }
+
+        usb_resulCode[port] = 1;
     } else {
         DPRINTF("DS34USB: ds34usb_get_data usb transfer error %d\n", ret);
     }
