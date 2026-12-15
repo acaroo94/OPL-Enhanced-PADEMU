@@ -131,6 +131,43 @@ static int ds5_open_input(int devId, UsbConfigDescriptor *config)
     return -1;
 }
 
+// DS4 v2 exposes audio interfaces before HID. Walk the configuration
+// descriptors by length and use interrupt endpoints only within HID.
+static void ds4_open_endpoints(int devId, UsbConfigDescriptor *config, int pad)
+{
+    u8 *desc = (u8 *)config;
+    int remaining = config->wTotalLength;
+    int hid_interface = 0;
+
+    while (remaining >= 2) {
+        int len = desc[0];
+
+        if (len < 2 || len > remaining)
+            break;
+
+        if (desc[1] == USB_DT_INTERFACE) {
+            hid_interface = len >= 9 && desc[3] == 0 && desc[5] == 0x03;
+        } else if (desc[1] == USB_DT_ENDPOINT && hid_interface && len >= 7) {
+            UsbEndpointDescriptor *ep = (UsbEndpointDescriptor *)desc;
+            int packet_size = ep->wMaxPacketSizeLB | (ep->wMaxPacketSizeHB << 8);
+
+            if ((ep->bmAttributes & 3) == USB_ENDPOINT_XFER_INT && packet_size == 64) {
+                if ((ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN) {
+                    if (ds34pad[pad].interruptEndp < 0)
+                        ds34pad[pad].interruptEndp = UsbOpenEndpointAligned(devId, ep);
+                } else if (ds34pad[pad].outEndp < 0) {
+                    ds34pad[pad].outEndp = UsbOpenEndpointAligned(devId, ep);
+                }
+            }
+        }
+
+        if (ds34pad[pad].interruptEndp >= 0 && ds34pad[pad].outEndp >= 0)
+            break;
+        desc += len;
+        remaining -= len;
+    }
+}
+
 int usb_connect(int devId)
 {
     int pad, epCount;
@@ -160,7 +197,15 @@ int usb_connect(int devId)
     ds34pad[pad].controlEndp = UsbOpenEndpoint(devId, NULL);
 
     device = (UsbDeviceDescriptor *)UsbGetDeviceStaticDescriptor(devId, NULL, USB_DT_DEVICE);
+    if (device == NULL || ds34pad[pad].controlEndp < 0) {
+        usb_release(pad);
+        return 1;
+    }
     config = (UsbConfigDescriptor *)UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG);
+    if (config == NULL) {
+        usb_release(pad);
+        return 1;
+    }
     if (device->idVendor == DS34_VID && device->idProduct == DS5_PID) {
         ds34pad[pad].type = DS5;
         ds34pad[pad].outEndp = -1;
@@ -189,6 +234,28 @@ int usb_connect(int devId)
             return 1;
         }
 
+        SignalSema(ds34pad[pad].sema);
+        return 0;
+    }
+
+    if (device->idVendor == DS34_VID &&
+        (device->idProduct == DS4_PID || device->idProduct == DS4_PID_SLIM)) {
+        ds34pad[pad].type = DS4;
+        ds34pad[pad].interruptEndp = -1;
+        ds34pad[pad].outEndp = -1;
+        ds4_open_endpoints(devId, config, pad);
+
+        // Input is essential; a missing output pipe must not disable controls.
+        if (ds34pad[pad].interruptEndp < 0) {
+            usb_release(pad);
+            return 1;
+        }
+
+        ds34pad[pad].status |= DS34USB_STATE_CONNECTED;
+        if (UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue, usb_config_set, (void *)pad) != USB_RC_OK) {
+            usb_release(pad);
+            return 1;
+        }
         SignalSema(ds34pad[pad].sema);
         return 0;
     }
@@ -318,6 +385,11 @@ static void usb_config_set(int result, int count, void *arg)
         return;
     }
 
+    if (ds34pad[pad].type == DS4 && result != USB_RC_OK) {
+        usb_release(pad);
+        return;
+    }
+
     ds34pad[pad].status |= DS34USB_STATE_CONFIGURED;
 
     if (ds34pad[pad].type == DS3) {
@@ -332,7 +404,8 @@ static void usb_config_set(int result, int count, void *arg)
         led[3] = 0;
     }
 
-    LEDRumble(led, 0, 0, pad);
+    if (ds34pad[pad].type != DS4 || ds34pad[pad].outEndp >= 0)
+        LEDRumble(led, 0, 0, pad);
 
     ds34pad[pad].status |= DS34USB_STATE_RUNNING;
 
@@ -624,6 +697,8 @@ int ds34usb_get_data(u8 *dst, int size, int port)
     if (ds34pad[port].type == DS5) {
         // No DS4 output reports: DualSense rumble and LEDs are not implemented yet.
         ds34pad[port].update_rum = 0;
+    } else if (ds34pad[port].type == DS4 && ds34pad[port].outEndp < 0) {
+        ds34pad[port].update_rum = 0;
     } else if (ds34pad[port].update_rum) {
         ret = LEDRumble(ds34pad[port].oldled, ds34pad[port].lrum, ds34pad[port].rrum, port);
         if (ret == USB_RC_OK)
@@ -699,6 +774,7 @@ int ds34usb_init(u8 pads, u8 options)
         ds34pad[pad].cmd_sema = -1;
         ds34pad[pad].controlEndp = -1;
         ds34pad[pad].interruptEndp = -1;
+        ds34pad[pad].outEndp = -1;
         ds34pad[pad].enabled = (pads >> pad) & 1;
         ds34pad[pad].type = 0;
 
