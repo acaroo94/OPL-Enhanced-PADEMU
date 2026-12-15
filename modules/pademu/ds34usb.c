@@ -19,6 +19,12 @@
 
 #define MAX_PADS 4
 
+// DualSense standard controller, USB input only.
+#define DS5                 4
+#define DS5_PID             0x0CE6
+#define DS5_USB_REPORT_ID   0x01
+#define DS5_USB_REPORT_SIZE 64
+
 static u8 output_01_report[] =
     {
         0x00,
@@ -87,10 +93,42 @@ int usb_probe(int devId)
         return 1;
     }
 
-    if (device->idVendor == DS34_VID && (device->idProduct == DS3_PID || device->idProduct == DS4_PID || device->idProduct == DS4_PID_SLIM))
+    if (device->idVendor == DS34_VID && (device->idProduct == DS3_PID || device->idProduct == DS4_PID || device->idProduct == DS4_PID_SLIM || device->idProduct == DS5_PID))
         return 1;
 
     return 0;
+}
+
+// DualSense is a composite audio/HID device. Select only the HID input endpoint.
+static int ds5_open_input(int devId, UsbConfigDescriptor *config)
+{
+    u8 *desc = (u8 *)config;
+    int remaining = config->wTotalLength;
+    int hid_interface = 0;
+
+    while (remaining >= 2) {
+        int len = desc[0];
+
+        if (len < 2 || len > remaining)
+            break;
+
+        if (desc[1] == USB_DT_INTERFACE) {
+            hid_interface = len >= 9 && desc[3] == 0 && desc[5] == 0x03;
+        } else if (desc[1] == USB_DT_ENDPOINT && hid_interface && len >= 7) {
+            UsbEndpointDescriptor *ep = (UsbEndpointDescriptor *)desc;
+            int packet_size = ep->wMaxPacketSizeLB | (ep->wMaxPacketSizeHB << 8);
+
+            if ((ep->bmAttributes & 3) == USB_ENDPOINT_XFER_INT &&
+                (ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN &&
+                packet_size == DS5_USB_REPORT_SIZE)
+                return UsbOpenEndpointAligned(devId, ep);
+        }
+
+        desc += len;
+        remaining -= len;
+    }
+
+    return -1;
 }
 
 int usb_connect(int devId)
@@ -123,6 +161,38 @@ int usb_connect(int devId)
 
     device = (UsbDeviceDescriptor *)UsbGetDeviceStaticDescriptor(devId, NULL, USB_DT_DEVICE);
     config = (UsbConfigDescriptor *)UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG);
+    if (device->idVendor == DS34_VID && device->idProduct == DS5_PID) {
+        ds34pad[pad].type = DS5;
+        ds34pad[pad].outEndp = -1;
+        ds34pad[pad].btn_delay = 0;
+        ds34pad[pad].update_rum = 0;
+
+        ds34pad[pad].data[0] = 0xFF;
+        ds34pad[pad].data[1] = 0xFF;
+        mips_memset(&ds34pad[pad].data[2], 0x7F, 4);
+        mips_memset(&ds34pad[pad].data[6], 0, 12);
+
+        if (config == NULL || ds34pad[pad].controlEndp < 0) {
+            usb_release(pad);
+            return 1;
+        }
+
+        ds34pad[pad].interruptEndp = ds5_open_input(devId, config);
+        if (ds34pad[pad].interruptEndp < 0) {
+            usb_release(pad);
+            return 1;
+        }
+
+        ds34pad[pad].status |= DS34USB_STATE_CONNECTED;
+        if (UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue, usb_config_set, (void *)pad) != USB_RC_OK) {
+            usb_release(pad);
+            return 1;
+        }
+
+        SignalSema(ds34pad[pad].sema);
+        return 0;
+    }
+
     interface = (UsbInterfaceDescriptor *)((char *)config + config->bLength);
 
     if (device->idProduct == DS3_PID) {
@@ -237,6 +307,17 @@ static void usb_config_set(int result, int count, void *arg)
 
     PollSema(ds34pad[pad].sema);
 
+    if (ds34pad[pad].type == DS5) {
+        if (result != USB_RC_OK) {
+            usb_release(pad);
+            return;
+        }
+
+        ds34pad[pad].status |= DS34USB_STATE_CONFIGURED | DS34USB_STATE_RUNNING;
+        SignalSema(ds34pad[pad].sema);
+        return;
+    }
+
     ds34pad[pad].status |= DS34USB_STATE_CONFIGURED;
 
     if (ds34pad[pad].type == DS3) {
@@ -270,9 +351,61 @@ static void DS3USB_init(int pad)
 
 #define MAX_DELAY 10
 
+// Convert the DualSense USB controls into the existing DS4 translation format.
+// USB report layout: ID, LX, LY, RX, RY, L2, R2, sequence, buttons.
+static void readDS5Report(const u8 *data, ds34usb_device *pad)
+{
+    struct ds4report report = {0};
+
+    report.ReportID = DS5_USB_REPORT_ID;
+    report.LeftStickX = data[1];
+    report.LeftStickY = data[2];
+    report.RightStickX = data[3];
+    report.RightStickY = data[4];
+    report.PressureL2 = data[5];
+    report.PressureR2 = data[6];
+
+    report.Dpad = data[8] & 0x0F;
+    report.Square = (data[8] >> 4) & 1;
+    report.Cross = (data[8] >> 5) & 1;
+    report.Circle = (data[8] >> 6) & 1;
+    report.Triangle = (data[8] >> 7) & 1;
+
+    report.L1 = data[9] & 1;
+    report.R1 = (data[9] >> 1) & 1;
+    report.L2 = (data[9] >> 2) & 1;
+    report.R2 = (data[9] >> 3) & 1;
+    report.Share = (data[9] >> 4) & 1; // Create becomes Select.
+    report.Option = (data[9] >> 5) & 1;
+    report.L3 = (data[9] >> 6) & 1;
+    report.R3 = (data[9] >> 7) & 1;
+    report.PSButton = data[10] & 1;
+
+    translate_pad_ds4(&report, &pad->ds2, 0);
+    padMacroPerform(&pad->ds2, report.PSButton);
+
+    if (report.PSButton) {
+        if (report.Share && pad->btn_delay == MAX_DELAY) {
+            if (pad->analog_btn < 2)
+                pad->analog_btn = !pad->analog_btn;
+            pad->btn_delay = 1;
+        } else if (pad->btn_delay < MAX_DELAY) {
+            pad->btn_delay++;
+        }
+    } else if (pad->btn_delay > 0) {
+        pad->btn_delay--;
+    }
+}
+
 static void readReport(u8 *data, int pad_idx)
 {
     ds34usb_device *pad = &ds34pad[pad_idx];
+
+    if (pad->type == DS5) {
+        readDS5Report(data, pad);
+        return;
+    }
+
     if (pad->type == GUITAR_GH || pad->type == GUITAR_RB) {
         struct ds3guitarreport *report;
 
@@ -468,10 +601,13 @@ int ds34usb_get_data(u8 *dst, int size, int port)
         TransferWait(ds34pad[port].sema);
 
         if (!usb_resulCode[port]) {
-            if (ds34pad[port].type != DS4 ||
-                (usb_report_bytes[port] >= (int)sizeof(struct ds4report) &&
-                 usb_report_bytes[port] <= MAX_BUFFER_SIZE &&
-                 usb_buf[0] == 0x01)) {
+            if (ds34pad[port].type == DS5) {
+                if (usb_report_bytes[port] == DS5_USB_REPORT_SIZE && usb_buf[0] == DS5_USB_REPORT_ID)
+                    readReport(usb_buf, port);
+            } else if (ds34pad[port].type != DS4 ||
+                       (usb_report_bytes[port] >= (int)sizeof(struct ds4report) &&
+                        usb_report_bytes[port] <= MAX_BUFFER_SIZE &&
+                        usb_buf[0] == 0x01)) {
                 readReport(usb_buf, port);
             }
         }
@@ -484,7 +620,10 @@ int ds34usb_get_data(u8 *dst, int size, int port)
     mips_memcpy(dst, ds34pad[port].data, size);
     ret = ds34pad[port].analog_btn & 1;
 
-    if (ds34pad[port].update_rum) {
+    if (ds34pad[port].type == DS5) {
+        // No DS4 output reports: DualSense rumble and LEDs are not implemented yet.
+        ds34pad[port].update_rum = 0;
+    } else if (ds34pad[port].update_rum) {
         ret = LEDRumble(ds34pad[port].oldled, ds34pad[port].lrum, ds34pad[port].rrum, port);
         if (ret == USB_RC_OK)
             TransferWait(ds34pad[port].cmd_sema);
