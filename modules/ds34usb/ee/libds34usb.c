@@ -10,6 +10,7 @@
 #define DS34USB_SET_LED    6
 #define DS34USB_GET_DATA   7
 #define DS34USB_RESET      8
+#define DS34USB_GET_DIAG   9
 
 #define DS34USB_BIND_RPC_ID 0x18E3878E
 
@@ -142,4 +143,14 @@ int ds34usb_reset()
         return 0;
 
     return (SifCallRpc(&ds34usb, DS34USB_RESET, 0, NULL, 0, NULL, 0, NULL, NULL) == 0);
+}
+
+int ds34usb_get_diag(int *data)
+{
+    if (!ds34usb_inited)
+        return 0;
+    if (SifCallRpc(&ds34usb, DS34USB_GET_DIAG, 0, rpcbuf, 0, rpcbuf, 56, NULL, NULL) != 0)
+        return 0;
+    memcpy(data, rpcbuf, 56);
+    return 1;
 }
