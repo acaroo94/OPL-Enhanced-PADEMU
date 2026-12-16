@@ -95,6 +95,41 @@ int usb_probe(int devId)
     return 0;
 }
 
+static void ds4_open_endpoints(int devId, UsbConfigDescriptor *config, int pad)
+{
+    u8 *desc = (u8 *)config;
+    int remaining = config->wTotalLength;
+    int hid_interface = 0;
+
+    while (remaining >= 2) {
+        int len = desc[0];
+
+        if (len < 2 || len > remaining)
+            break;
+
+        if (desc[1] == USB_DT_INTERFACE) {
+            hid_interface = len >= 9 && desc[3] == 0 && desc[5] == 0x03;
+        } else if (desc[1] == USB_DT_ENDPOINT && hid_interface && len >= 7) {
+            UsbEndpointDescriptor *ep = (UsbEndpointDescriptor *)desc;
+            int packet_size = ep->wMaxPacketSizeLB | (ep->wMaxPacketSizeHB << 8);
+
+            if ((ep->bmAttributes & 3) == USB_ENDPOINT_XFER_INT && packet_size == 64) {
+                if ((ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN) {
+                    if (ds34pad[pad].interruptEndp < 0)
+                        ds34pad[pad].interruptEndp = UsbOpenEndpointAligned(devId, ep);
+                } else if (ds34pad[pad].outEndp < 0) {
+                    ds34pad[pad].outEndp = UsbOpenEndpointAligned(devId, ep);
+                }
+            }
+        }
+
+        if (ds34pad[pad].interruptEndp >= 0 && ds34pad[pad].outEndp >= 0)
+            break;
+        desc += len;
+        remaining -= len;
+    }
+}
+
 int usb_connect(int devId)
 {
     int pad, epCount;
@@ -124,7 +159,34 @@ int usb_connect(int devId)
     ds34pad[pad].controlEndp = UsbOpenEndpoint(devId, NULL);
 
     device = (UsbDeviceDescriptor *)UsbGetDeviceStaticDescriptor(devId, NULL, USB_DT_DEVICE);
+    if (device == NULL || ds34pad[pad].controlEndp < 0) {
+        usb_release(pad);
+        return 1;
+    }
     config = (UsbConfigDescriptor *)UsbGetDeviceStaticDescriptor(devId, device, USB_DT_CONFIG);
+    if (config == NULL) {
+        usb_release(pad);
+        return 1;
+    }
+    if (device->idProduct == DS4_PID || device->idProduct == DS4_PID_SLIM) {
+        ds34pad[pad].type = DS4;
+        ds34pad[pad].data[0] = 0xFF;
+        ds34pad[pad].data[1] = 0xFF;
+        mips_memset(&ds34pad[pad].data[2], 0x80, 4);
+        mips_memset(&ds34pad[pad].data[6], 0, 12);
+        ds4_open_endpoints(devId, config, pad);
+        if (ds34pad[pad].interruptEndp < 0) {
+            usb_release(pad);
+            return 1;
+        }
+        ds34pad[pad].status |= DS34USB_STATE_CONNECTED;
+        if (UsbSetDeviceConfiguration(ds34pad[pad].controlEndp, config->bConfigurationValue, usb_config_set, (void *)pad) != USB_RC_OK) {
+            usb_release(pad);
+            return 1;
+        }
+        SignalSema(ds34pad[pad].sema);
+        return 0;
+    }
     interface = (UsbInterfaceDescriptor *)((char *)config + config->bLength);
 
     if (device->idProduct == DS3_PID) {
@@ -203,6 +265,7 @@ static void usb_release(int pad)
 }
 
 static int usb_resulCode;
+static int usb_report_bytes;
 
 static void usb_data_cb(int resultCode, int bytes, void *arg)
 {
@@ -211,6 +274,7 @@ static void usb_data_cb(int resultCode, int bytes, void *arg)
     // DPRINTF("DS34USB: usb_data_cb: res %d, bytes %d, arg %p \n", resultCode, bytes, arg);
 
     usb_resulCode = resultCode;
+    usb_report_bytes = bytes;
 
     SignalSema(ds34pad[pad].sema);
 }
@@ -230,6 +294,17 @@ static void usb_config_set(int result, int count, void *arg)
     u8 led[4];
 
     PollSema(ds34pad[pad].sema);
+
+    // Diagnostic: isolate DS4 input from asynchronous output traffic.
+    if (ds34pad[pad].type == DS4) {
+        if (result != USB_RC_OK) {
+            usb_release(pad);
+            return;
+        }
+        ds34pad[pad].status |= DS34USB_STATE_CONFIGURED | DS34USB_STATE_RUNNING;
+        SignalSema(ds34pad[pad].sema);
+        return;
+    }
 
     ds34pad[pad].status |= DS34USB_STATE_CONFIGURED;
 
@@ -487,7 +562,7 @@ static int LEDRUM(u8 *led, u8 lrum, u8 rrum, int pad)
 
     WaitSema(ds34pad[pad].sema);
 
-    if (ds34pad[pad].update_rum) {
+    if (ds34pad[pad].type != DS4 && ds34pad[pad].update_rum) {
         ret = LEDRumble(led, lrum, rrum, pad);
 
         if (ret == USB_RC_OK)
@@ -538,11 +613,15 @@ void ds34usb_get_data(char *dst, int size, int port)
 
     PollSema(ds34pad[port].sema);
 
+    usb_resulCode = 1;
+    usb_report_bytes = 0;
     ret = UsbInterruptTransfer(ds34pad[port].interruptEndp, usb_buf, MAX_BUFFER_SIZE, usb_data_cb, (void *)port);
 
     if (ret == USB_RC_OK) {
         TransferWait(ds34pad[port].sema);
-        if (!usb_resulCode)
+        if (!usb_resulCode &&
+            (ds34pad[port].type != DS4 ||
+             (usb_report_bytes == 64 && usb_buf[0] == 0x01 && (usb_buf[5] & 0x0F) <= 8)))
             readReport(usb_buf, port);
 
         usb_resulCode = 1;
