@@ -31,6 +31,10 @@
 // Last Played Auto Start
 #include <time.h>
 
+#ifdef PADEMU
+extern int ds34usb_get_diag(int *data);
+#endif
+
 static int gScheduledOps;
 static int gCompletedOps;
 static int gTerminate;
@@ -1580,6 +1584,32 @@ void guiMainLoop(void)
 
         // Render overlaying gui thingies :)
         guiDrawOverlays();
+
+#ifdef PADEMU
+        {
+            static int diag[14];
+            static int ready;
+            static unsigned int frames;
+            char line[100];
+            u64 white = GS_SETREG_RGBA(0x80, 0x80, 0x80, 0x80);
+
+            if ((frames++ % 30) == 0)
+                ready = ds34usb_get_diag(diag);
+            rmDrawRect(8, 8, screenWidth - 16, 100, GS_SETREG_RGBA(0x00, 0x00, 0x00, 0x80));
+            if (!ready) {
+                fntRenderString(gTheme->fonts[0], 16, 14, ALIGN_NONE, 0, 0, "DS4 DIAG: RPC not ready", white);
+            } else {
+                snprintf(line, sizeof(line), "DS4 DIAG probe:%d PID:%04X stage:%d IN:%d OUT:%d", diag[0], (unsigned int)diag[1], diag[2], diag[3], diag[4]);
+                fntRenderString(gTheme->fonts[0], 16, 14, ALIGN_NONE, 0, 0, line, white);
+                snprintf(line, sizeof(line), "CFG submit:%d cb:%d RX submit:%d cb:%d", diag[13], diag[5], diag[6], diag[7]);
+                fntRenderString(gTheme->fonts[0], 16, 36, ALIGN_NONE, 0, 0, line, white);
+                snprintf(line, sizeof(line), "RX len:%d valid:%d attempts:%d", diag[8], diag[9], diag[12]);
+                fntRenderString(gTheme->fonts[0], 16, 58, ALIGN_NONE, 0, 0, line, white);
+                snprintf(line, sizeof(line), "Raw: %08X %08X", (unsigned int)diag[10], (unsigned int)diag[11]);
+                fntRenderString(gTheme->fonts[0], 16, 80, ALIGN_NONE, 0, 0, line, white);
+            }
+        }
+#endif
 
         if (gEnableNotifications)
             guiShowNotifications();
