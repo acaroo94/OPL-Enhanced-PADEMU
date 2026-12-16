@@ -241,6 +241,12 @@ int usb_connect(int devId)
     if (device->idVendor == DS34_VID &&
         (device->idProduct == DS4_PID || device->idProduct == DS4_PID_SLIM)) {
         ds34pad[pad].type = DS4;
+        ds34pad[pad].btn_delay = 0;
+        ds34pad[pad].update_rum = 0;
+        ds34pad[pad].data[0] = 0xFF;
+        ds34pad[pad].data[1] = 0xFF;
+        mips_memset(&ds34pad[pad].data[2], 0x80, 4);
+        mips_memset(&ds34pad[pad].data[6], 0, 12);
         ds34pad[pad].interruptEndp = -1;
         ds34pad[pad].outEndp = -1;
         ds4_open_endpoints(devId, config, pad);
@@ -404,7 +410,8 @@ static void usb_config_set(int result, int count, void *arg)
         led[3] = 0;
     }
 
-    if (ds34pad[pad].type != DS4 || ds34pad[pad].outEndp >= 0)
+    // Diagnostic build: DS4 controls only, no LED/rumble USB traffic.
+    if (ds34pad[pad].type != DS4)
         LEDRumble(led, 0, 0, pad);
 
     ds34pad[pad].status |= DS34USB_STATE_RUNNING;
@@ -679,9 +686,8 @@ int ds34usb_get_data(u8 *dst, int size, int port)
                 if (usb_report_bytes[port] == DS5_USB_REPORT_SIZE && usb_buf[0] == DS5_USB_REPORT_ID)
                     readReport(usb_buf, port);
             } else if (ds34pad[port].type != DS4 ||
-                       (usb_report_bytes[port] >= (int)sizeof(struct ds4report) &&
-                        usb_report_bytes[port] <= MAX_BUFFER_SIZE &&
-                        usb_buf[0] == 0x01)) {
+                       (usb_report_bytes[port] == MAX_BUFFER_SIZE &&
+                        usb_buf[0] == 0x01 && (usb_buf[5] & 0x0F) <= 8)) {
                 readReport(usb_buf, port);
             }
         }
@@ -697,7 +703,7 @@ int ds34usb_get_data(u8 *dst, int size, int port)
     if (ds34pad[port].type == DS5) {
         // No DS4 output reports: DualSense rumble and LEDs are not implemented yet.
         ds34pad[port].update_rum = 0;
-    } else if (ds34pad[port].type == DS4 && ds34pad[port].outEndp < 0) {
+    } else if (ds34pad[port].type == DS4) {
         ds34pad[port].update_rum = 0;
     } else if (ds34pad[port].update_rum) {
         ret = LEDRumble(ds34pad[port].oldled, ds34pad[port].lrum, ds34pad[port].rrum, port);
